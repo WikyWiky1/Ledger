@@ -97,6 +97,12 @@ main{padding:18px var(--pad) 0;}
 .nextline .lbl{letter-spacing:.12em;text-transform:uppercase;font-size:10.5px;}
 .newbase{padding:0 13px 10px;font-family:'Barlow Semi Condensed',sans-serif;
   font-size:12.5px;color:var(--dim);letter-spacing:.03em;}
+/* --- fixed plan line (read-only) + typo-flagged sets --- */
+.planline{display:flex;align-items:baseline;gap:8px;padding:0 13px 10px;
+  font-family:'Barlow Semi Condensed',sans-serif;font-size:12.5px;letter-spacing:.04em;color:var(--muted);}
+.planline .lbl{color:var(--dim);letter-spacing:.12em;text-transform:uppercase;font-size:10.5px;flex:none;}
+.planline .cue{color:var(--dim);}
+.odd{color:var(--deload);text-decoration:line-through;}
 
 .sets{border-top:1px solid var(--line-soft);}
 .set{display:flex;align-items:center;gap:8px;padding:8px 13px;border-bottom:1px solid var(--line-soft);}
@@ -613,7 +619,8 @@ function defaults(){
     history:[],
     cardio:[],
     library:{},
-    appearance:{}
+    appearance:{},
+    engineV:2
   };
 }
 let state=defaults();
@@ -626,25 +633,157 @@ function stepFor(w){
 }
 const roundTo=(v,s)=>Math.round(v/s)*s;
 
-/*  Double progression, applied per set:
-    reps at or above the top of the range  -> add weight, reps back to the bottom
-    reps inside the range                  -> hold weight, add one rep
-    reps under the bottom                  -> pull weight back ~10%, reps to the bottom
-    Integrity guard: when adding load, the increase is anchored to the heavier of
-    the standing goal and what was actually lifted, so one stray light-but-high-rep
-    entry can never quietly lower your working weight. */
-function nextGoal(prev,actual,lo,hi){
-  const aw=parseFloat(actual.w), ar=parseInt(actual.r,10);
-  if(isNaN(aw)||isNaN(ar)) return prev;
-  const pw=(prev&&prev.w!=null&&prev.w!=='')?parseFloat(prev.w):NaN;
-  if(ar>=hi){
-    const base=isNaN(pw)?aw:Math.max(aw,pw);
-    const s=stepFor(base);
-    return {w:roundTo(base+s,s), r:lo};
+/* ================= engine v2 =================
+   Straight sets: one working weight for every set of a lift.
+     every working set at the top of the range  -> add one step, reps back to the bottom
+     otherwise                                  -> same weight, one more rep per set
+     most working sets under the bottom         -> pull back ~10%, reps to the bottom
+   The working weight is the heaviest weight that made the bottom of the range;
+   lighter sets before it count as warm-ups and are ignored.
+   Typo filter: a set far off both the other sets that day and the lift's recent
+   trend (or wildly off the trend on its own) stays in history but never feeds
+   the goal, the trend charts, or best-set. Blank or partial sets are skipped. */
+const ENGINE_V=2;
+const PLAN={
+  'db bench press':{sets:3,lo:6,hi:10,rest:'3 min',cue:'full rest, keep sets even'},
+  'db lateral shoulder raise':{sets:3,lo:10,hi:15,rest:'60–90 s',cue:'slow on the way down'},
+  'overhead db tricep ext':{sets:3,lo:10,hi:15,rest:'90 s'},
+  'incline db fly':{sets:3,lo:10,hi:15,rest:'90 s',cue:'deep stretch'},
+  'cable tricep pushdown':{sets:3,lo:10,hi:15,rest:'60–90 s'},
+  'leg press':{sets:3,lo:6,hi:10,rest:'3 min',cue:'3 × 10 clean, then +10 lb'},
+  'leg curl':{sets:4,lo:10,hi:15,rest:'90 s'},
+  'leg extension':{sets:4,lo:10,hi:15,rest:'90 s'},
+  'seated calf raise':{sets:3,lo:15,hi:20,rest:'60 s',cue:'pause at the bottom'},
+  'seated cable row':{sets:3,lo:8,hi:12,rest:'2–3 min'},
+  'shrugs':{sets:3,lo:10,hi:15,rest:'90 s',cue:'2 s hold at the top'},
+  'cable standing lat pulldown':{sets:3,lo:8,hi:12,rest:'2 min'},
+  'lat pulldown':{sets:3,lo:8,hi:12,rest:'2 min'},
+  'unilateral raised db seated curl':{sets:3,lo:8,hi:12,rest:'60–90 s'},
+  'hammer curl':{sets:3,lo:10,hi:15,rest:'60–90 s'},
+  'face pull':{sets:3,lo:12,hi:15,rest:'60 s'},
+  'db romanian deadlift':{sets:3,lo:8,hi:12,rest:'2 min'},
+  'db shoulder press - seated':{sets:3,lo:6,hi:10,rest:'2–3 min'},
+  'side shoulder raise machine':{sets:3,lo:10,hi:15,rest:'60–90 s'},
+  'unilateral cable tricep pushdown':{sets:3,lo:10,hi:15,rest:'60 s'},
+  'front shoulder cable raise':{sets:3,lo:10,hi:15,rest:'60 s'},
+  'db bi/tri finisher':{sets:2,fixed:true,text:'2 × 100',rest:'as needed',cue:'light, steady pace'}
+};
+const COMPOUND=/press|row|pulldown|pull-down|squat|deadlift|dip|chin|pull-up|pullup/i;
+function planOf(e){
+  const p=PLAN[libKey(e.name)];
+  if(p) return p;
+  if(!String(e.name||'').trim()) return null;
+  return COMPOUND.test(e.name)
+    ?{sets:3,lo:e.lo,hi:e.hi,rest:'2–3 min',auto:true}
+    :{sets:3,lo:e.lo,hi:e.hi,rest:'60–90 s',auto:true};
+}
+function planText(e){
+  const p=planOf(e); if(!p) return '';
+  const body=p.text||`${p.sets} × ${p.lo}–${p.hi}`;
+  return `${body} · rest ${p.rest}`;
+}
+const needSets=e=>{ const p=planOf(e), n=e.sets?e.sets.length:3;
+  return Math.max(1,Math.min(p&&p.sets?p.sets:n,n)); };
+
+const median=a=>{ if(!a.length) return NaN; const s=a.slice().sort((x,y)=>x-y), m=s.length>>1;
+  return s.length%2?s[m]:(s[m-1]+s[m])/2; };
+function parseSet(s){ const w=parseFloat(s&&s.w), r=parseInt(s&&s.r,10);
+  return {w,r,ok:!isNaN(w)&&!isNaN(r)&&w>=0&&r>0}; }
+
+// typical working weight for a lift across its last 6 logged sessions before `before`
+function refWeight(key,before){
+  const cut=before?new Date(before).getTime():Infinity, meds=[];
+  (state.history||[]).forEach(h=>{
+    const t=new Date(h.date).getTime(); if(t>=cut) return;
+    (h.ex||[]).forEach(x=>{
+      if(libKey(x.name)!==key) return;
+      const ws=(x.sets||[]).map(parseSet).filter(p=>p.ok&&p.w>0).map(p=>p.w);
+      if(ws.length) meds.push({t,m:median(ws)});
+    });
+  });
+  meds.sort((a,b)=>b.t-a.t);
+  // one odd early session is not a trend: need at least two before judging against it
+  return meds.length>=2?median(meds.slice(0,6).map(x=>x.m)):NaN;
+}
+// mark each set usable or not; `bad` means it looks like a typo
+function screenSets(sets,ref,hi){
+  const ps=(sets||[]).map(parseSet);
+  const repCap=Math.max(30,(hi||15)*2.5);
+  const off=(w,base,up,down)=>!isNaN(base)&&base>0&&Math.abs(w-base)>2*stepFor(base)&&(w>base*up||w<base*down);
+  return ps.map((p,i)=>{
+    if(!p.ok) return {...p,use:false,bad:false};
+    if(p.r>repCap) return {...p,use:false,bad:true};
+    if(p.w===0) return {...p,use:true,bad:false};
+    const others=ps.filter((q,j)=>j!==i&&q.ok&&q.w>0).map(q=>q.w);
+    const M=median(others), hasRef=!isNaN(ref);
+    // light warm-ups are normal, so the low side is far more forgiving than the high side
+    let bad=false;
+    if(others.length&&hasRef) bad=off(p.w,M,1.5,0.3)&&off(p.w,ref,1.5,0.4); // off the day AND the trend
+    else if(others.length>=2) bad=off(p.w,M,2,0.3);                          // new lift: off the day
+    else if(!others.length&&hasRef) bad=off(p.w,ref,1.5,0.4);               // lone set vs trend
+    return {...p,use:!bad,bad};
+  });
+}
+function oddFlags(name,sets,date){
+  const rec=libGet(name), hi=rec?rec.hi:15;
+  return screenSets(sets,refWeight(libKey(name),date),hi).map(p=>p.bad);
+}
+// screened sets -> next goals (one per set row), or prev if nothing usable
+function progress(prev,scr,lo,hi,count,need){
+  const use=scr.filter(p=>p.use);
+  if(!use.length) return prev;
+  const clean=use.filter(p=>p.r>=lo);
+  const top=clean.length?Math.max(...clean.map(p=>p.w)):Math.max(...use.map(p=>p.w));
+  const s=stepFor(top);
+  const at=use.filter(p=>p.w<=top&&p.w>=top-s/2);          // sets at the working weight
+  const W=Math.min(...at.map(p=>p.w));
+  const reps=at.map(p=>p.r);
+  const fill=g=>Array.from({length:count},()=>({...g}));
+  if(hi>=100) return Array.from({length:count},(_,i)=>({w:W,r:reps[Math.min(i,reps.length-1)]})); // finisher: no progression
+  if(at.length>=need&&reps.every(r=>r>=hi)) return fill({w:+(W+stepFor(W)).toFixed(2),r:lo});
+  if(reps.filter(r=>r<lo).length*2>reps.length){
+    const st=stepFor(W); return fill({w:Math.max(st,roundTo(W*0.9,st)),r:lo});
   }
-  if(ar>=lo) return {w:aw, r:Math.min(ar+1,hi)};
-  const s=stepFor(aw);
-  return {w:Math.max(roundTo(aw*0.9,s),s), r:lo};
+  return Array.from({length:count},(_,i)=>({w:W,r:Math.min(hi,reps[Math.min(i,reps.length-1)]+1)}));
+}
+function goalsFrom(e,sets,date,prev){
+  const scr=screenSets(sets,refWeight(libKey(e.name),date),e.hi);
+  return {goals:progress(prev,scr,e.lo,e.hi,e.sets.length,needSets(e)),flagged:scr.filter(p=>p.bad).length};
+}
+// rebuild a lift's goal by replaying its logged load-week sessions, oldest first
+function replayGoals(e){
+  const k=libKey(e.name); let g=null;
+  (state.history||[]).slice().reverse().forEach(h=>{
+    if(h.deload) return;
+    (h.ex||[]).forEach(x=>{ if(libKey(x.name)===k) g=goalsFrom(e,x.sets,h.date,g).goals; });
+  });
+  return g;
+}
+// one-time move to engine v2: plan ranges, then fresh goals from history
+function migrateEngine(){
+  if(state.engineV===ENGINE_V) return false;
+  const fixRange=o=>{ const p=PLAN[libKey(o.name)]; if(p&&!p.fixed){ o.lo=p.lo; o.hi=p.hi; } };
+  state.days.forEach(d=>d.ex.forEach(e=>{
+    fixRange(e);
+    // match the set rows to the plan, but never drop numbers already typed in
+    const p=PLAN[libKey(e.name)];
+    if(p&&p.sets&&!e.sets.some(s=>s.w!==''||s.r!=='')){
+      while(e.sets.length<p.sets) e.sets.push({w:'',r:'',done:false});
+      e.sets.length=p.sets;
+    }
+    if(!e.timed){ e.goals=replayGoals(e); e.next=null; e.nextWeek=null; padGoals(e); }
+    libSave(e);
+  }));
+  Object.values(state.library||{}).forEach(rec=>{
+    if(usedIn(libKey(rec.name)).length) return;            // already rebuilt above
+    fixRange(rec);
+    if(!rec.timed){
+      const tmp={name:rec.name,lo:rec.lo,hi:rec.hi,sets:Array.from({length:Math.max(1,rec.setCount||3)})};
+      rec.goals=replayGoals(tmp); rec.next=null; rec.nextWeek=null;
+    }
+  });
+  state.engineV=ENGINE_V;
+  return true;
 }
 function deloadOf(g,hi){
   if(!g||g.w==null||g.w==='') return g;
@@ -869,6 +1008,7 @@ function render(){
         ${timed?`<span class="tgt timed">TIMED</span>`:`<span class="tgt ${readyToProgress(e)?'ready':''}">${e.lo}–${e.hi}</span>`}
         <button class="kebab" data-exmenu="${ei}" aria-label="Exercise options">⋮</button>
       </div>
+      ${(!timed&&planText(e))?(()=>{ const p=planOf(e); return `<div class="planline"><span class="lbl">Plan</span><span class="data">${esc(planText(e))}${p&&p.cue?` <span class="cue">· ${esc(p.cue)}</span>`:''}</span></div>`; })():''}
       ${timed
         ?`<div class="newbase">Timed hold — log weight (optional) and time as m:ss. Placeholder shows last time.</div>`
         :(hasGoals?`
@@ -1101,6 +1241,7 @@ $('#btnFinish').onclick=()=>{
   });
   if(state.history.length>400) state.history.length=400;
 
+  let flagged=0;
   d.ex.forEach(e=>{
     const touched=e.sets.some(s=>s.w!==''||s.r!=='');
     if(touched){
@@ -1108,18 +1249,11 @@ $('#btnFinish').onclick=()=>{
       if(!dl&&!e.timed){
         // deload weeks never move the progression; timed lifts don't use it
         padGoals(e);
-        const computed=e.sets.map((s,si)=>{
-          const prev=e.goals?e.goals[si]:null;
-          if(s.w===''&&s.r==='') return prev;
-          if(!prev){
-            const w=parseFloat(s.w), r=parseInt(s.r,10);
-            return (isNaN(w)||isNaN(r))?null:nextGoal({w,r},s,e.lo,e.hi);
-          }
-          return nextGoal(prev,s,e.lo,e.hi);
-        });
+        const prev=(e.goals&&e.goals.some(g=>g&&g.w!=null&&g.w!==''))?e.goals:null;
+        const res=goalsFrom(e,e.last.sets,date,prev);
+        flagged+=res.flagged;
         // held until the week turns over on Sunday
-        e.next=computed;
-        e.nextWeek=thisWeekKey();
+        if(res.goals){ e.next=res.goals; e.nextWeek=thisWeekKey(); }
       }
     }
     e.sets.forEach(s=>{s.w='';s.r='';s.done=false;});
@@ -1140,7 +1274,8 @@ $('#btnFinish').onclick=()=>{
       await sleep(2500);
       ok=await saveNow() && await verifySaved();
     }
-    if(ok) toast(dl?'Logged · deload, targets held':'Logged · next up '+day().name);
+    if(ok&&flagged) toast(`Logged · ${flagged} set${flagged>1?'s':''} looked like a typo, ignored for goals`);
+    else if(ok) toast(dl?'Logged · deload, targets held':'Logged · next up '+day().name);
     else if(!live.length) toast('No storage available — open History and Export now');
     else{
       scheduleRetry();            // it keeps trying on its own from here
@@ -1191,7 +1326,10 @@ $('#btnHistory').onclick=()=>{
   // walk every week from this one back to the oldest, so blank weeks show up too
   const oldest=Math.min(...groups.keys(),...cgroups.keys());
   const weeks=[];
-  for(let t=calWeekStart(new Date()).getTime(); t>=oldest; t-=604800000){
+  // step back by calendar week, not by a fixed 7×24 h, so daylight-saving changes
+  // don't knock older weeks off their Sunday-midnight keys
+  for(let d=calWeekStart(new Date()); d.getTime()>=oldest; d=calWeekStart(new Date(d.getTime()-3*86400000))){
+    const t=d.getTime();
     weeks.push({t,
       list:(groups.get(t)||[]).slice().sort((a,b)=>new Date(b.date)-new Date(a.date)),
       cardio:(cgroups.get(t)||[]).slice().sort((a,b)=>new Date(b.date)-new Date(a.date))});
@@ -1238,7 +1376,9 @@ $('#btnHistory').onclick=()=>{
               ${editable?`<button class="sess-del" data-delsess="${esc(s.date)}" aria-label="Delete session">×</button>`:''}
             </div>
             <div class="sess-body">
-              ${s.ex.map(e=>`<em>${esc(e.name)}</em> — ${e.sets.map(x=>`${esc(x.w||'—')}×${esc(x.r||'—')}`).join(', ')}`).join('<br>')}
+              ${s.ex.map(e=>{ const fl=oddFlags(e.name,e.sets,s.date);
+                return `<em>${esc(e.name)}</em> — ${e.sets.map((x,xi)=>{ const t=`${esc(x.w||'—')}×${esc(x.r||'—')}`;
+                  return fl[xi]?`<span class="odd">${t}</span>`:t; }).join(', ')}`; }).join('<br>')}
             </div>
           </div>`;}).join('')}
         ${cn?`
@@ -1382,7 +1522,9 @@ $('#importFile').onchange=ev=>{
         if(!Array.isArray(state.history)) state.history=[];
         if(!Array.isArray(state.cardio)) state.cardio=[];
         if(!state.appearance) state.appearance={};
-        syncLibrary(); closeSheet(); render(); applyAppearance(); saveNow(); toast('Backup restored');
+        syncLibrary(); const mig=migrateEngine();
+        closeSheet(); render(); applyAppearance(); saveNow();
+        toast(mig?'Backup restored · goals rebuilt from history':'Backup restored');
       });
   };
   fr.onerror=()=>toast("Couldn't read that file");
@@ -1471,12 +1613,14 @@ function liftSeries(name){
   state.history.forEach(h=>{
     h.ex.forEach(e=>{
       if(libKey(e.name)!==k) return;
-      const ws=e.sets.map(s=>parseFloat(s.w)).filter(v=>!isNaN(v));
+      const fl=oddFlags(e.name,e.sets,h.date);
+      const good=e.sets.filter((_,i)=>!fl[i]);
+      const ws=good.map(s=>parseFloat(s.w)).filter(v=>!isNaN(v));
       out.push({
         date:h.date, deload:!!h.deload,
         top:ws.length?Math.max(...ws):null,
-        vol:exVolume(e.sets),
-        sets:e.sets
+        vol:exVolume(good),
+        sets:e.sets, flags:fl
       });
     });
   });
@@ -1517,7 +1661,8 @@ function openTrend(name){
   const rows=s.slice().reverse().slice(0,12).map(p=>`
     <div class="trow">
       <span class="d data">${fmtNum(p.date)}${p.deload?' <i>DL</i>':''}</span>
-      <span class="s data">${p.sets.map(x=>`${esc(x.w||'—')}×${esc(x.r||'—')}`).join('  ')}</span>
+      <span class="s data">${p.sets.map((x,xi)=>{ const t=`${esc(x.w||'—')}×${esc(x.r||'—')}`;
+        return p.flags&&p.flags[xi]?`<span class="odd">${t}</span>`:t; }).join('  ')}</span>
       <span class="v data">${p.vol?fmtVol(p.vol):'—'}</span>
     </div>`).join('');
 
@@ -1532,7 +1677,7 @@ function openTrend(name){
     ${wp.length<2&&vp.length<2?`<div class="note">Log this lift a couple more times and the trend lines will fill in.</div>`:''}
     <div class="chartlbl">Recent sessions</div>
     <div class="tlist">${rows}</div>
-    <div class="note">Amber dots mark deload sessions — expect those to dip. Volume is weight × reps, summed.</div>`);
+    <div class="note">Amber dots mark deload sessions — expect those to dip. Volume is weight × reps, summed. Struck-through sets look like typos: they stay on record but never count toward goals, best set, or these charts.</div>`);
 }
 
 /* ================= cardio =================
@@ -1971,6 +2116,7 @@ $('#btnMenu').onclick=openOptions;
     if(!state.appearance) state.appearance={};
   }
   syncLibrary();
+  migrateEngine();
   promotePending();
   applyAppearance();
   scheduleComet();
